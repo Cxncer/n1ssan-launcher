@@ -24,6 +24,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Resource Include="assets\scenes\night-scene.png" />
     <Resource Include="connection-white.png" />
     <Resource Include="cs2-white.png" />
     <Resource Include="dll-white.png" />

@@ -1,16 +1,19 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Windows.Media.Imaging;
-using System.Windows.Media.Animation;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Media;
-using System.Windows.Threading;
-using System.Runtime.InteropServices;
+using System.Windows.Controls;
 using System.Windows.Interop;
-
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace n1ssan_launcher
 {
@@ -20,9 +23,33 @@ namespace n1ssan_launcher
         private readonly BridgeProcessManager _bridgeManager = new();
         private readonly WebProcessManager _webManager = new();
         private readonly StartupStateMachine _startupStateMachine = new();
-        private readonly System.Threading.SemaphoreSlim _destinationLaunchGate = new(1, 1);
+        private readonly SemaphoreSlim _destinationLaunchGate = new(1, 1);
+        private readonly UpdateService _updateService = new();
+        private readonly SemaphoreSlim _updateGate = new(1, 1);
 
-        // Add these Interop definitions inside MainWindow class
+        private enum ViewMode
+        {
+            Dashboard,
+            Destination,
+            Offsets
+        }
+
+        private enum StatusVisual
+        {
+            Idle,
+            Ok,
+            Error
+        }
+
+        private enum UpdateUiState
+        {
+            Idle,
+            Downloading,
+            Ready,
+            Restarting
+        }
+
+        // Interop for the DWM glass backdrop.
         [StructLayout(LayoutKind.Sequential)]
         private struct DWM_BLURBEHIND
         {
@@ -37,7 +64,32 @@ namespace n1ssan_launcher
 
         private const uint DWM_BB_ENABLE = 0x00000001;
 
-        // Replace your current Window_SourceInitialized method with this:
+        private static readonly SolidColorBrush InkMuteBrush = CreateBrush(0x8F, 0xC6, 0xDB, 0xF8);
+        private static readonly SolidColorBrush InkFaintBrush = CreateBrush(0x5C, 0xC6, 0xDB, 0xF8);
+        private static readonly SolidColorBrush OkBrush = CreateBrush(0xFF, 0xA4, 0xE7, 0xBA);
+        private static readonly SolidColorBrush OkDotBrush = CreateBrush(0xFF, 0xB9, 0xF0, 0xC8);
+        private static readonly SolidColorBrush ErrBrush = CreateBrush(0xFF, 0xFF, 0x9F, 0x96);
+        private static readonly DropShadowEffect OkDotGlow = CreateGlow(Color.FromRgb(0x78, 0xDC, 0xA0), 0.6);
+        private static readonly DropShadowEffect ErrDotGlow = CreateGlow(Color.FromRgb(0xFF, 0x78, 0x6C), 0.5);
+
+        private ViewMode _view = ViewMode.Dashboard;
+        private bool _startupInProgress;
+        private bool _isClosing;
+        private bool _cs2Ready;
+        private bool _bridgeReady;
+        private bool _dllReady;
+        private int _cs2Pid;
+        private int _injectedPid;
+        private string _lastDllStatusMessage = string.Empty;
+
+        private OffsetScanReport? _offsetsReport;
+        private UpdateInfo? _updateInfo;
+        private StagedUpdate? _stagedUpdate;
+        private UpdateUiState _updateUiState = UpdateUiState.Idle;
+        private bool _updateRequired;
+        private bool _startupUpdateCheckDone;
+        private DispatcherTimer? _toastTimer;
+
         private void Window_SourceInitialized(object? sender, EventArgs e)
         {
             IntPtr windowHandle = new WindowInteropHelper(this).Handle;
@@ -54,28 +106,31 @@ namespace n1ssan_launcher
             WindowGlassEffects.Apply(this);
         }
 
-        private bool _startupInProgress;
-        private bool _isClosing;
-        private bool _cs2Ready;
-        private bool _bridgeReady;
-        private bool _dllReady;
-        private int _cs2Pid;
-        private int _injectedPid;
-        private string _lastDllStatusMessage = string.Empty;
+        public MainWindow() : this(null)
+        {
+        }
 
-        public MainWindow()
+        internal MainWindow(OffsetScanReport? offsetReport)
         {
             InitializeComponent();
             LoadBrandAssets();
+            VersionChipText.Text = LauncherVersion.Display;
             UpdateRoundedClip();
             AnimateAurora();
-            StartupDiagnostics.Write("========== DOMINATE session started ==========");
-            StartupDiagnostics.Write("[DOMINATE] Log file: " + StartupDiagnostics.LogPath);
-            StartupDiagnostics.Write("[DOMINATE] Base directory: " + AppContext.BaseDirectory);
+
+            StartupDiagnostics.Write("========== n1ssan session started ==========");
+            StartupDiagnostics.Write("[n1ssan] Version: " + LauncherVersion.Full);
+            StartupDiagnostics.Write("[n1ssan] Log file: " + StartupDiagnostics.LogPath);
+            StartupDiagnostics.Write("[n1ssan] Base directory: " + AppContext.BaseDirectory);
 
             _startupStateMachine.StateChanged += OnStartupStateChanged;
 
             Background = Brushes.Transparent;
+
+            UpdateCS2Status();
+            UpdateBridgeStatus(false, "Waiting");
+            UpdateDllStatus(false, "Waiting");
+            SetReadiness("Waiting for CS2", false);
 
             _statusTimer.Interval = TimeSpan.FromSeconds(2);
 
@@ -87,19 +142,20 @@ namespace n1ssan_launcher
                 RefreshDominateButton();
             };
 
-            UpdateCS2Status();
-
             _statusTimer.Start();
 
-            // Allow the welcome screen to finish before startup.
+            if (offsetReport != null && offsetReport.NeedsUpdate)
+                ShowOffsets(offsetReport);
+
+            _ = CheckForUpdatesAtStartupAsync();
             _ = BeginStartupAfterWelcomeAsync();
         }
 
         private async Task BeginStartupAfterWelcomeAsync()
         {
-            await Task.Delay(2500);
+            await Task.Delay(350);
 
-            if (!_isClosing)
+            if (!_isClosing && _view != ViewMode.Offsets)
                 await MonitorStartupAsync();
         }
 
@@ -134,9 +190,7 @@ namespace n1ssan_launcher
 
             _cs2Ready = running;
 
-            UpdateCs2Status(
-                running,
-                running ? $"CS2 is running (PID {_cs2Pid})" : "Waiting for game");
+            UpdateCs2Status(running, running ? "Running" : "Waiting");
         }
 
         // ========================================================
@@ -145,18 +199,15 @@ namespace n1ssan_launcher
 
         private async Task MonitorStartupAsync()
         {
-            if (_isClosing || _startupInProgress)
+            if (_isClosing || _startupInProgress || _updateRequired || _offsetsReport != null)
                 return;
 
             bool gameRunning = FindCs2() != null;
 
             if (!gameRunning)
             {
-                if (_startupStateMachine.Current !=
-                    StartupState.WaitingForGame)
-                {
+                if (_startupStateMachine.Current != StartupState.WaitingForGame)
                     _startupStateMachine.Reset();
-                }
 
                 _cs2Pid = 0;
                 _injectedPid = 0;
@@ -165,11 +216,8 @@ namespace n1ssan_launcher
                 return;
             }
 
-            if (_startupStateMachine.Current !=
-                StartupState.WaitingForGame)
-            {
+            if (_startupStateMachine.Current != StartupState.WaitingForGame)
                 return;
-            }
 
             await RunStartupPipelineAsync();
         }
@@ -187,12 +235,20 @@ namespace n1ssan_launcher
                     return;
 
                 // STEP 1: Game detected.
-                _startupStateMachine.TryTransition(
-                    StartupState.GameDetected);
+                _startupStateMachine.TryTransition(StartupState.GameDetected);
+
+                // Gate: n1ssan must be current before any injection starts.
+                await EnsureUpdateCheckedAsync();
+                if (_updateRequired)
+                {
+                    StartupDiagnostics.Write(
+                        "[n1ssan] A newer build is available; startup paused until the update is applied.");
+                    _startupStateMachine.Reset();
+                    return;
+                }
 
                 // STEP 2: Initialize Bridge.
-                _startupStateMachine.TryTransition(
-                    StartupState.BridgeStarting);
+                _startupStateMachine.TryTransition(StartupState.BridgeStarting);
 
                 await _bridgeManager.EnsureRunningAsync();
 
@@ -203,36 +259,32 @@ namespace n1ssan_launcher
                     return;
                 }
 
-                _startupStateMachine.TryTransition(
-                    StartupState.BridgeReady);
+                _startupStateMachine.TryTransition(StartupState.BridgeReady);
 
-                StartupDiagnostics.Write("[DOMINATE] Bridge is healthy. Starting Obsidian Web.");
+                StartupDiagnostics.Write("[n1ssan] Bridge is healthy. Starting Obsidian Web.");
 
                 // STEP 3: Start the Obsidian Vite development server.
-                _startupStateMachine.TryTransition(
-                    StartupState.WebStarting);
+                _startupStateMachine.TryTransition(StartupState.WebStarting);
 
                 if (!_bridgeManager.IsPackagedRelease)
                     await _webManager.EnsureRunningAsync(_bridgeManager.ProjectRoot);
 
-                // Do not advance if CS2 closed during initialization.
                 if (!IsCS2Running())
                 {
                     _startupStateMachine.Reset();
                     return;
                 }
 
-                _startupStateMachine.TryTransition(
-                    StartupState.WebReady);
+                _startupStateMachine.TryTransition(StartupState.WebReady);
 
-                StartupDiagnostics.Write("[DOMINATE] Bridge and Obsidian Web are ready.");
+                StartupDiagnostics.Write("[n1ssan] Bridge and Obsidian Web are ready.");
 
                 // Inject in neutral mode. The DLL must reach READY before the
-                // user opens the DOMINATE destination selector.
+                // user opens the destination selector.
                 Cs2Instance? game = FindCs2();
                 if (game == null)
                 {
-                    StartupDiagnostics.Write("[DOMINATE] CS2 closed before injection.");
+                    StartupDiagnostics.Write("[n1ssan] CS2 closed before injection.");
                     _startupStateMachine.Reset();
                     return;
                 }
@@ -240,14 +292,14 @@ namespace n1ssan_launcher
                 _cs2Pid = game.Pid;
                 _startupStateMachine.TryTransition(StartupState.LoaderStarting);
 
-                StartupDiagnostics.Write($"[DOMINATE] Injecting neutral runtime into CS2 PID={game.Pid}.");
+                StartupDiagnostics.Write($"[n1ssan] Injecting neutral runtime into CS2 PID={game.Pid}.");
                 InjectorResult injection = await InjectorRunner.RunAsync(game.Pid, CancellationToken.None);
                 StartupDiagnostics.Write(
-                    $"[DOMINATE] Injector exit={injection.ExitCode}, timedOut={injection.TimedOut}, result={injection.ResultLine}");
+                    $"[n1ssan] Injector exit={injection.ExitCode}, timedOut={injection.TimedOut}, result={injection.ResultLine}");
                 if (!string.IsNullOrWhiteSpace(injection.Output))
-                    StartupDiagnostics.Write("[DOMINATE] Injector stdout: " + Compact(injection.Output));
+                    StartupDiagnostics.Write("[n1ssan] Injector stdout: " + Compact(injection.Output));
                 if (!string.IsNullOrWhiteSpace(injection.Error))
-                    StartupDiagnostics.Write("[DOMINATE] Injector stderr: " + Compact(injection.Error));
+                    StartupDiagnostics.Write("[n1ssan] Injector stderr: " + Compact(injection.Error));
 
                 if (!injection.Ok)
                     throw new InvalidOperationException("Injector failed: " + InjectorRunner.Describe(injection));
@@ -263,18 +315,16 @@ namespace n1ssan_launcher
 
                 _dllReady = true;
                 StartupDiagnostics.Write(
-                    "[DOMINATE] Neutral DLL is ready: " + dllMessage +
+                    "[n1ssan] Neutral DLL is ready: " + dllMessage +
                     (dllSnapshot != null ? $" (build {dllSnapshot.BuildId})" : string.Empty));
 
                 // Pre-flight gate: a schema sweep that lost an econ field means
-                // the hardcoded offsets belong to another CS2 build. The runtime
-                // already refuses to write; stop here instead of launching a
-                // session that silently keeps every real skin.
+                // the hardcoded offsets belong to another CS2 build.
                 if (DllStatusMonitor.TryReadArmoryOffsets(game.Pid, out ArmoryOffsetsReport? offsets) &&
                     offsets != null)
                 {
                     StartupDiagnostics.Write(
-                        $"[DOMINATE] Offsets: {offsets.Applied}/{offsets.Checked} found by name, " +
+                        $"[n1ssan] Offsets: {offsets.Applied}/{offsets.Checked} found by name, " +
                         $"{offsets.Unresolved} unresolved, write gate " +
                         (offsets.CoreTrusted ? "open" : "CLOSED") + ".");
 
@@ -290,10 +340,8 @@ namespace n1ssan_launcher
             }
             catch (Exception ex)
             {
-                StartupDiagnostics.Write("[DOMINATE] Startup failed: " + ex);
-
-                _startupStateMachine.TryTransition(
-                    StartupState.Failed);
+                StartupDiagnostics.Write("[n1ssan] Startup failed: " + ex);
+                _startupStateMachine.TryTransition(StartupState.Failed);
             }
             finally
             {
@@ -302,13 +350,224 @@ namespace n1ssan_launcher
         }
 
         // ========================================================
+        // UPDATE CHECK + INCREMENTAL UPDATE
+        // ========================================================
+
+        private async Task CheckForUpdatesAtStartupAsync()
+        {
+            await Task.Delay(350);
+            if (!_isClosing)
+                await EnsureUpdateCheckedAsync();
+        }
+
+        private async Task EnsureUpdateCheckedAsync()
+        {
+            if (_updateInfo != null || _startupUpdateCheckDone)
+                return;
+
+            await _updateGate.WaitAsync();
+
+            try
+            {
+                if (_updateInfo != null || _startupUpdateCheckDone)
+                    return;
+
+                UpdateInfo? info = await _updateService.CheckAsync();
+                _startupUpdateCheckDone = true;
+
+                if (info == null)
+                    return;
+
+                _updateInfo = info;
+                _updateRequired = true;
+
+                StartupDiagnostics.Write(
+                    $"[Update] {LauncherVersion.Display} -> {info.LatestTag} " +
+                    $"({(info.UsesDelta ? "delta" : "full")} asset, {info.DownloadBytes} bytes); injection paused.");
+
+                if (!Dispatcher.CheckAccess())
+                    Dispatcher.Invoke(() => ShowUpdateAvailable(info));
+                else
+                    ShowUpdateAvailable(info);
+            }
+            finally
+            {
+                _updateGate.Release();
+            }
+        }
+
+        private void ShowUpdateAvailable(UpdateInfo info)
+        {
+            if (_isClosing)
+                return;
+
+            _updateUiState = UpdateUiState.Idle;
+            UpdateLabelText.Text = "UPDATE AVAILABLE";
+            UpdateVersionText.Text = $"{LauncherVersion.Display} → {info.LatestTag}";
+            UpdateDescText.Text = FormatMegabytes(info.DownloadBytes);
+            UpdateBarFill.Width = 0;
+            UpdateButton.Content = "UPDATE NOW";
+            UpdateButton.IsEnabled = true;
+            UpdateCard.BorderBrush = (Brush)FindResource("UpdateCardBorderBrush");
+            UpdateCard.Visibility = Visibility.Visible;
+            SystemReadinessText.Visibility = Visibility.Collapsed;
+
+            RefreshDominateButton();
+        }
+
+        private async void Update_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updateInfo == null)
+                return;
+
+            if (_updateUiState == UpdateUiState.Idle)
+                await BeginUpdateAsync(_updateInfo);
+            else if (_updateUiState == UpdateUiState.Ready)
+                await ApplyUpdateAndRestartAsync();
+        }
+
+        private async Task BeginUpdateAsync(UpdateInfo info)
+        {
+            _updateUiState = UpdateUiState.Downloading;
+            UpdateButton.IsEnabled = false;
+            UpdateButton.Content = "DOWNLOADING 0%";
+            UpdateLabelText.Text = "DOWNLOADING UPDATE";
+            UpdateDescText.Text = $"0.0 / {FormatMegabytes(info.DownloadBytes)}";
+            UpdateCard.BorderBrush = (Brush)FindResource("UpdateCardBorderBrush");
+
+            var progress = new Progress<UpdateProgress>(ReportUpdateProgress);
+
+            try
+            {
+                StagedUpdate staged = await _updateService.DownloadAndStageAsync(info, progress);
+                _stagedUpdate = staged;
+                _updateUiState = UpdateUiState.Ready;
+
+                UpdateBarFill.Width = Math.Max(0, UpdateBarTrack.ActualWidth);
+                UpdateLabelText.Text = "UPDATE READY";
+                UpdateDescText.Text = info.LatestTag;
+                UpdateCard.BorderBrush = (Brush)FindResource("UpdateCardReadyBorderBrush");
+                UpdateButton.IsEnabled = true;
+                UpdateButton.Content = "RESTART TO APPLY";
+
+                StartupDiagnostics.Write(
+                    $"[Update] Staged {info.LatestTag}: {staged.ChangedFiles.Count} changed file(s).");
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("[Update] Download failed: " + ex);
+                _updateUiState = UpdateUiState.Idle;
+                UpdateLabelText.Text = "UPDATE AVAILABLE";
+                UpdateDescText.Text = "Download failed";
+                UpdateBarFill.Width = 0;
+                UpdateButton.IsEnabled = true;
+                UpdateButton.Content = "TRY AGAIN";
+            }
+        }
+
+        private void ReportUpdateProgress(UpdateProgress progress)
+        {
+            double fraction = progress.Fraction;
+            int percent = (int)Math.Round(fraction * 100);
+
+            UpdateBarFill.Width = Math.Max(0, UpdateBarTrack.ActualWidth) * fraction;
+            UpdateDescText.Text = $"{FormatNumberMegabytes(progress.BytesReceived)} / {FormatMegabytes(progress.TotalBytes)}";
+            UpdateButton.Content = $"DOWNLOADING {percent}%";
+        }
+
+        private async Task ApplyUpdateAndRestartAsync()
+        {
+            if (_stagedUpdate == null || _updateInfo == null)
+                return;
+
+            _updateUiState = UpdateUiState.Restarting;
+            UpdateButton.IsEnabled = false;
+            UpdateLabelText.Text = "RESTARTING";
+            UpdateDescText.Text = _updateInfo.LatestTag;
+            UpdateButton.Content = "RESTARTING…";
+            ShowToast($"Restarting into {_updateInfo.LatestTag}…");
+
+            await Task.Delay(1400);
+
+            try
+            {
+                UpdateService.LaunchApplyScript(_stagedUpdate, Process.GetCurrentProcess().Id);
+                _isClosing = true;
+                _statusTimer.Stop();
+                Close();
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("[Update] Could not start the apply script: " + ex);
+                _updateUiState = UpdateUiState.Ready;
+                UpdateLabelText.Text = "UPDATE READY";
+                UpdateButton.IsEnabled = true;
+                UpdateButton.Content = "RESTART TO APPLY";
+                ShowToast("Restart failed");
+            }
+        }
+
+        private static string FormatMegabytes(long bytes)
+            => bytes > 0 ? $"{bytes / (1024.0 * 1024.0):0.0} MB" : "—";
+
+        private static string FormatNumberMegabytes(long bytes)
+            => (bytes / (1024.0 * 1024.0)).ToString("0.0");
+
+        // ========================================================
+        // OFFSETS SCREEN
+        // ========================================================
+
+        private void ShowOffsets(OffsetScanReport report)
+        {
+            _offsetsReport = report;
+            List<OffsetEntryResult> changed = report.ChangedEntries.ToList();
+
+            OffsetsEyebrowText.Text = $"CS2 OFFSETS · {changed.Count} MISSING";
+            OffsetsList.ItemsSource = changed;
+            OffsetsButton.Content = "UPDATE OFFSETS";
+            OffsetsButton.IsEnabled = true;
+            ShowView(ViewMode.Offsets);
+        }
+
+        private async void OffsetsUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            if (_offsetsReport == null)
+                return;
+
+            OffsetsButton.IsEnabled = false;
+            OffsetsButton.Content = "UPDATING…";
+
+            try
+            {
+                OffsetScanReport report = _offsetsReport;
+                OffsetApplyReport apply = await Task.Run(() => OffsetService.Apply(report));
+
+                StartupDiagnostics.Write(
+                    $"[Offsets] Applied {apply.Changed.Count} offset(s), {apply.Blocked.Count} blocked; " +
+                    $"dataset {apply.DatasetVersion}.");
+
+                OffsetsButton.Content = "UPDATED";
+                ShowToast("Offsets updated");
+                await Task.Delay(800);
+
+                _offsetsReport = null;
+                ShowView(ViewMode.Dashboard);
+                SetReadiness("Starting n1ssan", false);
+                await MonitorStartupAsync();
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("[Offsets] Update failed: " + ex);
+                ShowToast("Offsets update failed");
+                OffsetsButton.Content = "TRY AGAIN";
+                OffsetsButton.IsEnabled = true;
+            }
+        }
+
+        // ========================================================
         // READ-ONLY DLL STATUS MONITOR
         // ========================================================
 
-        /// <summary>
-        /// Waits for the injected DLL to publish READY or DEGRADED while it initializes.
-        /// FAILED reasons and stale/missing heartbeats are returned as actionable text.
-        /// </summary>
         private async Task<(bool Ready, string Message, DllStatusSnapshot? Snapshot)>
             WaitForDllReadyAsync(int pid, TimeSpan timeout)
         {
@@ -338,10 +597,10 @@ namespace n1ssan_launcher
                             StringComparison.Ordinal))
                     {
                         _lastDllStatusMessage = message;
-                        StartupDiagnostics.Write("[DOMINATE] DLL status: " + message);
+                        StartupDiagnostics.Write("[n1ssan] DLL status: " + message);
                     }
 
-                    UpdateDllStatus(isReady, message);
+                    UpdateDllStatus(isReady, isReady ? "Attached" : "Connecting");
 
                     if (isFailure)
                     {
@@ -360,7 +619,7 @@ namespace n1ssan_launcher
                 else
                 {
                     lastMessage = message;
-                    UpdateDllStatus(false, message);
+                    UpdateDllStatus(false, "Connecting");
                 }
 
                 await Task.Delay(1000);
@@ -406,7 +665,14 @@ namespace n1ssan_launcher
 
             _dllReady = found && isReady;
 
-            UpdateDllStatus(isReady, message);
+            if (isFailure)
+            {
+                UpdateDllError();
+            }
+            else
+            {
+                UpdateDllStatus(isReady, isReady ? "Attached" : "Connecting");
+            }
 
             if (!string.Equals(
                     _lastDllStatusMessage,
@@ -414,23 +680,19 @@ namespace n1ssan_launcher
                     StringComparison.Ordinal))
             {
                 _lastDllStatusMessage = message;
-                StartupDiagnostics.Write("[DOMINATE] DLL status: " + message);
+                StartupDiagnostics.Write("[n1ssan] DLL status: " + message);
             }
 
             if (isFailure)
             {
-                SetReadiness(
-                    "DLL initialization failed: " +
-                        (snapshot?.Reason ?? "unknown error"),
-                    true);
+                StartupDiagnostics.Write(
+                    "[n1ssan] DLL failure: " +
+                    (snapshot?.Reason ?? "unknown error"));
+                SetReadiness("DLL failed", true);
             }
             else if (state == StartupState.Ready)
             {
-                SetReadiness(
-                    isReady
-                        ? "n1ssan is connected and ready."
-                        : "The DLL heartbeat is no longer current.",
-                    !isReady);
+                SetReadiness(isReady ? "Ready" : "Waiting for runtime", !isReady);
             }
         }
 
@@ -442,9 +704,7 @@ namespace n1ssan_launcher
         {
             if (!Dispatcher.CheckAccess())
             {
-                Dispatcher.Invoke(() =>
-                    OnStartupStateChanged(state));
-
+                Dispatcher.Invoke(() => OnStartupStateChanged(state));
                 return;
             }
 
@@ -455,111 +715,82 @@ namespace n1ssan_launcher
                     _cs2Ready = false;
                     _bridgeReady = false;
                     _dllReady = false;
-                    UpdateCs2Status(false, "Waiting for CS2");
-                    UpdateBridgeStatus(false, "Waiting for game");
-                    UpdateDllStatus(false, "Waiting for connection");
+                    UpdateCS2Status();
+                    UpdateBridgeStatus(false, "Waiting");
+                    UpdateDllStatus(false, "Waiting");
+                    SetReadiness("Waiting for CS2", false);
 
-                    SetReadiness(
-                        "Waiting for Counter-Strike 2.",
-                        false);
+                    if (_view == ViewMode.Destination)
+                        ShowView(ViewMode.Dashboard);
 
                     break;
 
                 case StartupState.GameDetected:
 
-                    UpdateCs2Status(true, "CS2 detected");
-                    UpdateBridgeStatus(false, "Preparing...");
-                    UpdateDllStatus(false, "Waiting for Bridge");
-
-                    SetReadiness(
-                        "CS2 detected. Preparing n1ssan.",
-                        false);
+                    UpdateCs2Status(true, "Running");
+                    UpdateBridgeStatus(false, "Waiting");
+                    UpdateDllStatus(false, "Waiting");
+                    SetReadiness("Detected CS2", false);
 
                     break;
 
                 case StartupState.BridgeStarting:
 
-                    UpdateBridgeStatus(false, "Initializing...");
-
-                    SetReadiness(
-                        "Initializing n1ssan Bridge.",
-                        false);
+                    UpdateBridgeStatus(false, "Starting");
+                    SetReadiness("Starting Bridge", false);
 
                     break;
 
                 case StartupState.BridgeReady:
 
                     _bridgeReady = true;
-                    UpdateBridgeStatus(true, "Bridge initialized");
-
-                    SetReadiness(
-                        "Bridge online. Preparing Obsidian Web.",
-                        false);
+                    UpdateBridgeStatus(true, "Connected");
+                    SetReadiness("Preparing Web", false);
 
                     break;
 
                 case StartupState.WebStarting:
 
-                    UpdateBridgeStatus(true, "Bridge online / Web starting");
-
-                    SetReadiness(
-                        $"Starting Obsidian Web at {_bridgeManager.ArmoryUrl}",
-                        false);
+                    SetReadiness("Starting Web", false);
 
                     break;
 
                 case StartupState.WebReady:
 
                     _bridgeReady = true;
-                    UpdateBridgeStatus(true, "Bridge + Web online");
-                    UpdateDllStatus(false, "Preparing neutral runtime");
-
-                    SetReadiness(
-                        "Bridge and Web are ready. Preparing native runtime.",
-                        false);
+                    UpdateBridgeStatus(true, "Connected");
+                    UpdateDllStatus(false, "Waiting");
+                    SetReadiness("Preparing runtime", false);
 
                     break;
 
                 case StartupState.LoaderStarting:
 
-                    UpdateDllStatus(false, "Starting injector...");
-
-                    SetReadiness(
-                        "Starting n1ssan injector.",
-                        false);
+                    UpdateDllStatus(false, "Injecting");
+                    SetReadiness("Injecting runtime", false);
 
                     break;
 
                 case StartupState.DllInitializing:
 
-                    UpdateDllStatus(false, "Initializing...");
-
-                    SetReadiness(
-                        "Waiting for the native runtime to report READY.",
-                        false);
+                    UpdateDllStatus(false, "Connecting");
+                    SetReadiness("Waiting for runtime", false);
 
                     break;
 
                 case StartupState.Ready:
 
-                    UpdateCs2Status(true, "CS2 detected");
-                    UpdateBridgeStatus(true, "Bridge connected");
-                    UpdateDllStatus(true, "DLL connected");
-
-                    SetReadiness(
-                        "DLL ready. Click DOMINATE to choose Loadout or Armory.",
-                        false);
+                    UpdateCs2Status(true, "Running");
+                    UpdateBridgeStatus(true, "Connected");
+                    UpdateDllStatus(true, "Attached");
+                    SetReadiness("Ready", false);
 
                     break;
 
                 case StartupState.Failed:
 
-                    UpdateBridgeStatus(false, "Initialization failed");
-                    UpdateDllStatus(false, "Not connected");
-
-                    SetReadiness(
-                        "Startup failed. Check diagnostic output.",
-                        true);
+                    UpdateDllError();
+                    SetReadiness("DLL failed", true);
 
                     break;
             }
@@ -579,7 +810,7 @@ namespace n1ssan_launcher
             SetImage(DllIcon, "dll-white.png");
         }
 
-        private static void SetImage(System.Windows.Controls.Image image, string fileName)
+        private static void SetImage(Image image, string fileName)
         {
             string baseDirectory = AppContext.BaseDirectory;
             string[] candidates =
@@ -597,7 +828,9 @@ namespace n1ssan_launcher
 
         private void AnimateAurora()
         {
-            if (AuroraGlow.RenderTransform is not TranslateTransform transform) return;
+            if (AuroraGlow.RenderTransform is not TranslateTransform transform)
+                return;
+
             transform.BeginAnimation(TranslateTransform.XProperty,
                 new DoubleAnimation(-24, 35, TimeSpan.FromSeconds(8))
                 { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
@@ -611,188 +844,156 @@ namespace n1ssan_launcher
 
         private void UpdateRoundedClip()
         {
-            if (GlassContent == null || GlassContent.ActualWidth <= 0 || GlassContent.ActualHeight <= 0) return;
-            GlassContent.Clip = new RectangleGeometry(new Rect(0, 0, GlassContent.ActualWidth, GlassContent.ActualHeight), 30, 30);
+            if (GlassContent == null || GlassContent.ActualWidth <= 0 || GlassContent.ActualHeight <= 0)
+                return;
+
+            GlassContent.Clip = new RectangleGeometry(
+                new Rect(0, 0, GlassContent.ActualWidth, GlassContent.ActualHeight),
+                30,
+                30);
         }
 
         private void Header_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
         {
-            if (e.ChangedButton == System.Windows.Input.MouseButton.Left && e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
+            if (e.ChangedButton == System.Windows.Input.MouseButton.Left &&
+                e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
             {
                 DragMove();
                 e.Handled = true;
             }
         }
 
-        private void UpdateCs2Status(
-            bool isReady,
-            string message)
-        {
-            SetStatus(
-                Cs2Icon,
-                Cs2StatusCircle,
-                Cs2StatusText,
-                isReady,
-                message);
-        }
+        private void UpdateCs2Status(bool isReady, string message)
+            => SetStatus(Cs2Icon, Cs2StatusDot, Cs2StatusText, isReady ? StatusVisual.Ok : StatusVisual.Idle, message);
 
-        private void UpdateBridgeStatus(
-            bool isReady,
-            string message)
-        {
-            SetStatus(
-                BridgeIcon,
-                BridgeStatusCircle,
-                BridgeStatusText,
-                isReady,
-                message);
-        }
+        private void UpdateBridgeStatus(bool isReady, string message)
+            => SetStatus(BridgeIcon, BridgeStatusDot, BridgeStatusText, isReady ? StatusVisual.Ok : StatusVisual.Idle, message);
 
-        private void UpdateDllStatus(
-            bool isReady,
-            string message)
-        {
-            SetStatus(
-                DllIcon,
-                DllStatusCircle,
-                DllStatusText,
-                isReady,
-                message);
-        }
+        private void UpdateDllStatus(bool isReady, string message)
+            => SetStatus(DllIcon, DllStatusDot, DllStatusText, isReady ? StatusVisual.Ok : StatusVisual.Idle, message);
 
-        private void SetStatus(
-            System.Windows.Controls.Image icon,
-            System.Windows.Shapes.Ellipse circle,
-            System.Windows.Controls.TextBlock label,
-            bool isReady,
-            string message)
-        {
-            circle.Stroke = isReady
-                ? new SolidColorBrush(
-                    Color.FromRgb(30, 215, 96))
-                : new SolidColorBrush(
-                    Color.FromRgb(146, 151, 144));
+        private void UpdateDllError()
+            => SetStatus(DllIcon, DllStatusDot, DllStatusText, StatusVisual.Error, "Failed");
 
-            circle.Fill = isReady
-                ? new SolidColorBrush(
-                    Color.FromArgb(70, 30, 215, 96))
-                : new SolidColorBrush(
-                    Color.FromArgb(51, 23, 24, 25));
+        private void SetStatus(Image icon, System.Windows.Shapes.Ellipse dot, TextBlock label, StatusVisual visual, string message)
+        {
+            bool ok = visual == StatusVisual.Ok;
+            bool error = visual == StatusVisual.Error;
+
+            dot.Fill = ok ? OkDotBrush : Brushes.Transparent;
+            dot.Stroke = ok ? OkDotBrush : error ? ErrBrush : InkFaintBrush;
+            dot.Effect = ok ? OkDotGlow : error ? ErrDotGlow : null;
 
             label.Text = message;
-            icon.Opacity = isReady ? 1.0 : 0.68;
-
-            label.Foreground = isReady
-                ? new SolidColorBrush(
-                    Color.FromRgb(30, 215, 96))
-                : new SolidColorBrush(
-                    Color.FromRgb(146, 151, 144));
+            label.Foreground = ok ? OkBrush : error ? ErrBrush : InkMuteBrush;
+            icon.Opacity = visual == StatusVisual.Idle ? 0.78 : 1.0;
         }
 
         private void RefreshDominateButton()
         {
             DominateButton.IsEnabled =
+                !_updateRequired &&
                 _startupStateMachine.Current == StartupState.Ready &&
                 _cs2Ready && _bridgeReady && _dllReady;
         }
 
-        private void SetReadiness(
-            string message,
-            bool isError)
+        private void SetReadiness(string message, bool isError)
         {
-            SystemReadinessText.Text = message;
+            if (_updateRequired)
+                return;
 
-            SystemReadinessText.Foreground = isError
-                ? new SolidColorBrush(
-                    Color.FromRgb(240, 100, 100))
-                : new SolidColorBrush(
-                    Color.FromRgb(146, 151, 144));
+            SystemReadinessText.Visibility = Visibility.Visible;
+            SystemReadinessText.Text = message;
+            SystemReadinessText.Foreground = isError ? ErrBrush : InkMuteBrush;
+        }
+
+        private void ShowView(ViewMode view)
+        {
+            _view = view;
+            DashboardView.Visibility = view == ViewMode.Dashboard ? Visibility.Visible : Visibility.Collapsed;
+            DestinationView.Visibility = view == ViewMode.Destination ? Visibility.Visible : Visibility.Collapsed;
+            OffsetsView.Visibility = view == ViewMode.Offsets ? Visibility.Visible : Visibility.Collapsed;
+            DominateButton.Visibility = view == ViewMode.Dashboard ? Visibility.Visible : Visibility.Collapsed;
+            OffsetsButton.Visibility = view == ViewMode.Offsets ? Visibility.Visible : Visibility.Collapsed;
+            FooterArea.Visibility = view == ViewMode.Destination ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void ShowToast(string text)
+        {
+            ToastText.Text = text;
+            ToastPill.BeginAnimation(UIElement.OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)));
+
+            _toastTimer?.Stop();
+            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+            _toastTimer.Tick += (_, _) =>
+            {
+                _toastTimer?.Stop();
+                ToastPill.BeginAnimation(UIElement.OpacityProperty,
+                    new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(220)));
+            };
+            _toastTimer.Start();
+        }
+
+        private static SolidColorBrush CreateBrush(byte a, byte r, byte g, byte b)
+        {
+            var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static DropShadowEffect CreateGlow(Color color, double opacity)
+        {
+            var glow = new DropShadowEffect
+            {
+                Color = color,
+                BlurRadius = 10,
+                ShadowDepth = 0,
+                Opacity = opacity
+            };
+            glow.Freeze();
+            return glow;
         }
 
         // ========================================================
         // DOMINATE
         // ========================================================
 
-        private async void Dominate_Click(
-            object sender,
-            RoutedEventArgs e)
+        private async void Dominate_Click(object sender, RoutedEventArgs e)
         {
-            SetReadiness("Verifying CS2, Bridge, and Web...", false);
+            if (_updateRequired)
+                return;
+
             UpdateCS2Status();
             _bridgeReady = await _bridgeManager.IsHealthyAsync();
-            UpdateBridgeStatus(_bridgeReady,
-                _bridgeReady ? "Bridge connected" : "Bridge unavailable");
+            UpdateBridgeStatus(_bridgeReady, _bridgeReady ? "Connected" : "Waiting");
 
             if (_startupStateMachine.Current != StartupState.Ready ||
                 !_cs2Ready || !_bridgeReady || !_dllReady)
             {
                 string missing = !_cs2Ready ? "CS2" :
                     !_bridgeReady ? "Bridge" :
-                    "Bridge/Web startup";
-                SetReadiness("DOMINATE is locked. Waiting for " + missing + ".", true);
-                StartupDiagnostics.Write("[DOMINATE] Workspace selector blocked; prerequisite missing: " + missing);
+                    "runtime";
+                SetReadiness("Waiting for " + missing, true);
+                StartupDiagnostics.Write("[n1ssan] Workspace selector blocked; prerequisite missing: " + missing);
                 return;
             }
 
-            DashboardView.Visibility = Visibility.Collapsed;
-            DestinationView.Visibility = Visibility.Visible;
-            DominateButton.Visibility = Visibility.Collapsed;
-            StartupDiagnostics.Write("[DOMINATE] CS2, Bridge, Web, and neutral DLL are ready. Workspace selector opened; mode will be selected in the running DLL.");
-            SetReadiness("Choose Armory or Loadout.", false);
+            ShowView(ViewMode.Destination);
+            StartupDiagnostics.Write("[n1ssan] Workspace selector opened; mode will be selected in the running DLL.");
         }
 
-        private System.Windows.Controls.Border? GetSpecularHighlight()
-            => DominateButton.Template.FindName("SpecularHighlight", DominateButton)
-                as System.Windows.Controls.Border;
-
-        private void DominateButton_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+        private async void Armory_Click(object sender, RoutedEventArgs e)
         {
-            if (GetSpecularHighlight()?.Background is not RadialGradientBrush brush)
-                return;
-
-            Point position = e.GetPosition(DominateButton);
-            double x = Math.Clamp(position.X / Math.Max(1, DominateButton.ActualWidth), 0.0, 1.0);
-            double y = Math.Clamp(position.Y / Math.Max(1, DominateButton.ActualHeight), 0.0, 1.0);
-            Point lightPosition = new(x, y);
-            brush.Center = lightPosition;
-            brush.GradientOrigin = lightPosition;
+            await OpenWorkspaceAsync("Armory", _bridgeManager.ArmoryUrl);
         }
 
-        private void DominateButton_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+        private async void Loadout_Click(object sender, RoutedEventArgs e)
         {
-            GetSpecularHighlight()?.BeginAnimation(
-                UIElement.OpacityProperty,
-                new DoubleAnimation(0.0, 0.82, TimeSpan.FromMilliseconds(180)));
+            await OpenWorkspaceAsync("Loadout", _bridgeManager.LoadoutUrl);
         }
 
-        private void DominateButton_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
-        {
-            GetSpecularHighlight()?.BeginAnimation(
-                UIElement.OpacityProperty,
-                new DoubleAnimation(0.82, 0.0, TimeSpan.FromMilliseconds(240)));
-        }
-
-        private async void Armory_Click(
-            object sender,
-            RoutedEventArgs e)
-        {
-            await OpenWorkspaceAsync(
-                "Armory",
-                _bridgeManager.ArmoryUrl);
-        }
-
-        private async void Loadout_Click(
-            object sender,
-            RoutedEventArgs e)
-        {
-            await OpenWorkspaceAsync(
-                "Loadout",
-                _bridgeManager.LoadoutUrl);
-        }
-
-        private async Task OpenWorkspaceAsync(
-            string workspaceName,
-            string url)
+        private async Task OpenWorkspaceAsync(string workspaceName, string url)
         {
             if (_isClosing)
                 return;
@@ -811,21 +1012,22 @@ namespace n1ssan_launcher
 
                 try
                 {
-                    SetReadiness($"Selecting {workspaceName} runtime mode...", false);
+                    ShowToast($"Opening {workspaceName}…");
 
                     await _bridgeManager.EnsureRunningAsync(resetRuntimeMode: false);
-                if (!_bridgeManager.IsPackagedRelease)
-                    await _webManager.EnsureRunningAsync(_bridgeManager.ProjectRoot);
+                    if (!_bridgeManager.IsPackagedRelease)
+                        await _webManager.EnsureRunningAsync(_bridgeManager.ProjectRoot);
 
                     Cs2Instance? game = FindCs2();
                     if (game == null)
                         throw new InvalidOperationException("CS2 is no longer running.");
 
                     if (!_dllReady || _injectedPid != game.Pid)
-                        throw new InvalidOperationException("The neutral DLL is not ready for the current CS2 process. Restart DOMINATE.");
+                        throw new InvalidOperationException(
+                            "The neutral DLL is not ready for the current CS2 process. Restart n1ssan.");
 
                     string runtimeMode = workspaceName == "Armory" ? "armory" : "loadout";
-                    StartupDiagnostics.Write($"[DOMINATE] Sending runtime mode '{runtimeMode}' to the already-injected DLL.");
+                    StartupDiagnostics.Write($"[n1ssan] Sending runtime mode '{runtimeMode}' to the already-injected DLL.");
                     await _bridgeManager.SelectRuntimeModeAsync(runtimeMode);
 
                     Process? browser = Process.Start(new ProcessStartInfo
@@ -838,16 +1040,17 @@ namespace n1ssan_launcher
                         throw new InvalidOperationException("The default browser could not be started.");
                     browser.Dispose();
 
-                    StartupDiagnostics.Write($"[DOMINATE] {workspaceName} opened: {url}");
-                    StartupDiagnostics.Write("[DOMINATE] Closing launcher; browser session now owns Bridge/Web lifetime.");
+                    StartupDiagnostics.Write($"[n1ssan] {workspaceName} opened: {url}");
+                    StartupDiagnostics.Write("[n1ssan] Closing launcher; browser session now owns Bridge/Web lifetime.");
                     _isClosing = true;
                     _statusTimer.Stop();
                     Close();
                 }
                 catch (Exception ex)
                 {
-                    StartupDiagnostics.Write($"[DOMINATE] Could not open {workspaceName}: {ex}");
-                    SetReadiness($"Could not open {workspaceName}. Check the startup log.", true);
+                    StartupDiagnostics.Write($"[n1ssan] Could not open {workspaceName}: {ex}");
+                    ShowView(ViewMode.Dashboard);
+                    SetReadiness($"Could not open {workspaceName}", true);
                 }
                 finally
                 {
@@ -864,25 +1067,21 @@ namespace n1ssan_launcher
         // WINDOW CONTROLS
         // ========================================================
 
-        private void Minimize_Click(
-            object sender,
-            RoutedEventArgs e)
+        private void Minimize_Click(object sender, RoutedEventArgs e)
         {
             WindowState = WindowState.Minimized;
         }
 
-        private void Close_Click(
-            object sender,
-            RoutedEventArgs e)
+        private void Close_Click(object sender, RoutedEventArgs e)
         {
             Close();
         }
-
 
         protected override void OnClosed(EventArgs e)
         {
             _isClosing = true;
             _statusTimer.Stop();
+            _toastTimer?.Stop();
 
             base.OnClosed(e);
         }
