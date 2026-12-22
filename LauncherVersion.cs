@@ -9,10 +9,10 @@ namespace n1ssan_launcher
     /// </summary>
     internal static class LauncherVersion
     {
-        public const string Full = "Beta.Build.v1.0.5";
-        public const string Display = "v1.0.5";
+        public const string Full = "Beta.Build.v1.0.4";
+        public const string Display = "v1.0.4";
 
-        public static readonly Version Number = new(1, 0, 5);
+        public static readonly Version Number = new(1, 0, 4);
 
         private static readonly Regex Pattern = new(
             @"(\d+)\.(\d+)\.(\d+)",

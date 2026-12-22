@@ -371,7 +371,7 @@
                                                    FontSize="7" Foreground="{StaticResource InkMuteBrush}" Margin="6,0,0,0"
                                                    VerticalAlignment="Center"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="UpdateVersionText" Text="v1.0.4 → v1.0.5" FontFamily="Consolas"
+                                    <TextBlock x:Name="UpdateVersionText" Text="v1.0.4 → latest" FontFamily="Consolas"
                                                FontSize="7" Foreground="{StaticResource ArrowBrush}" HorizontalAlignment="Right"
                                                VerticalAlignment="Center"/>
                                 </Grid>
