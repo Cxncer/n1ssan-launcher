@@ -19,9 +19,11 @@ namespace n1ssan_launcher
         public Version Current { get; init; } = new(0, 0, 0);
         public Version Latest { get; init; } = new(0, 0, 0);
         public string LatestTag { get; init; } = string.Empty;
+        public UpdateAsset? DeltaAsset { get; init; }
         public UpdateAsset? FullAsset { get; init; }
 
-        public UpdateAsset? SelectedAsset => FullAsset;
+        public UpdateAsset? SelectedAsset => DeltaAsset ?? FullAsset;
+        public bool UsesDelta => DeltaAsset != null;
         public long DownloadBytes => SelectedAsset?.Size ?? 0;
     }
 
@@ -41,13 +43,13 @@ namespace n1ssan_launcher
         public string LatestTag { get; init; } = string.Empty;
         public List<string> ChangedFiles { get; init; } = new();
         public List<string> RemovedFiles { get; init; } = new();
+        public bool UsedDelta { get; init; }
     }
 
     /// <summary>
     /// Checks the latest GitHub release before the DLL is injected, downloads
-    /// the full win64 archive, stages only the changed files and applies them
-    /// after restart. Releases ship one archive only; the old delta bundle
-    /// path was removed so the updater has one download route.
+    /// the matching delta bundle when one exists (or the full win64 archive),
+    /// stages only the changed files and applies them after restart.
     /// </summary>
     internal sealed class UpdateService
     {
@@ -117,6 +119,11 @@ namespace n1ssan_launcher
                 }
 
                 string latestTag = LauncherVersion.ShortTag(latest);
+                string deltaName =
+                    $"n1ssan-delta-from-{LauncherVersion.Display}-to-{latestTag}.zip";
+
+                UpdateAsset? delta = assets.FirstOrDefault(asset =>
+                    string.Equals(asset.Name, deltaName, StringComparison.OrdinalIgnoreCase));
 
                 UpdateAsset? full = assets
                     .Where(asset => asset.Name.StartsWith("n1ssan-", StringComparison.OrdinalIgnoreCase) &&
@@ -124,7 +131,7 @@ namespace n1ssan_launcher
                     .OrderByDescending(asset => asset.Size)
                     .FirstOrDefault();
 
-                if (full == null)
+                if (delta == null && full == null)
                 {
                     StartupDiagnostics.Write(
                         $"[Update] Release {latestTag} has no launcher asset; continuing.");
@@ -136,6 +143,7 @@ namespace n1ssan_launcher
                     Current = LauncherVersion.Number,
                     Latest = latest,
                     LatestTag = latestTag,
+                    DeltaAsset = delta,
                     FullAsset = full
                 };
             }
@@ -172,18 +180,26 @@ namespace n1ssan_launcher
             ZipFile.ExtractToDirectory(zipPath, extractRoot, overwriteFiles: true);
 
             string payloadRoot = extractRoot;
-            string nested = Path.Combine(extractRoot, "n1ssan");
-            if (Directory.Exists(nested))
-                payloadRoot = nested;
+            if (!info.UsesDelta)
+            {
+                string nested = Path.Combine(extractRoot, "n1ssan");
+                if (Directory.Exists(nested))
+                    payloadRoot = nested;
+            }
 
             string installRoot = ResolveInstallRoot();
-            var removed = new List<string>();
+            List<string> removed = info.UsesDelta
+                ? ReadRemovedFiles(payloadRoot)
+                : new List<string>();
 
             var changed = new List<string>();
 
             foreach (string sourcePath in Directory.EnumerateFiles(payloadRoot, "*", SearchOption.AllDirectories))
             {
                 string relative = Path.GetRelativePath(payloadRoot, sourcePath);
+
+                if (string.Equals(relative, "delta.json", StringComparison.OrdinalIgnoreCase))
+                    continue;
 
                 string targetPath = Path.Combine(installRoot, relative);
 
@@ -192,7 +208,7 @@ namespace n1ssan_launcher
             }
 
             StartupDiagnostics.Write(
-                $"[Update] Staged {info.LatestTag} (full): " +
+                $"[Update] Staged {info.LatestTag} ({(info.UsesDelta ? "delta" : "full")}): " +
                 $"{changed.Count} changed file(s), {removed.Count} removed file(s), install root {installRoot}.");
 
             return new StagedUpdate
@@ -202,7 +218,8 @@ namespace n1ssan_launcher
                 InstallRoot = installRoot,
                 LatestTag = info.LatestTag,
                 ChangedFiles = changed,
-                RemovedFiles = removed
+                RemovedFiles = removed,
+                UsedDelta = info.UsesDelta
             };
         }
 
@@ -240,6 +257,36 @@ namespace n1ssan_launcher
 
             if (received == 0)
                 throw new IOException("The update download was empty.");
+        }
+
+        private static List<string> ReadRemovedFiles(string payloadRoot)
+        {
+            var removed = new List<string>();
+            string deltaPath = Path.Combine(payloadRoot, "delta.json");
+
+            if (!File.Exists(deltaPath))
+                return removed;
+
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(File.ReadAllText(deltaPath));
+                if (document.RootElement.TryGetProperty("removed", out JsonElement removedElement) &&
+                    removedElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in removedElement.EnumerateArray())
+                    {
+                        string? relative = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(relative))
+                            removed.Add(relative);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("[Update] Could not read delta.json: " + ex.Message);
+            }
+
+            return removed;
         }
 
         private static bool HashesMatch(string left, string right)
