@@ -46,10 +46,13 @@ namespace n1ssan_launcher
             if (GlassContent == null || GlassContent.ActualWidth <= 0 || GlassContent.ActualHeight <= 0)
                 return;
 
+            // Match the inner corner of RootBorder (30px radius minus its 1px
+            // border) so the content never paints over the rounded border.
+            double radius = Math.Max(0, RootBorder.CornerRadius.TopLeft - RootBorder.BorderThickness.Top);
             GlassContent.Clip = new RectangleGeometry(
                 new Rect(0, 0, GlassContent.ActualWidth, GlassContent.ActualHeight),
-                30,
-                30);
+                radius,
+                radius);
         }
 
         private void Window_Drag_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)

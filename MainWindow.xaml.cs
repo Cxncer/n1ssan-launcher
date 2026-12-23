@@ -49,21 +49,6 @@ namespace n1ssan_launcher
             Restarting
         }
 
-        // Interop for the DWM glass backdrop.
-        [StructLayout(LayoutKind.Sequential)]
-        private struct DWM_BLURBEHIND
-        {
-            public uint dwFlags;
-            [MarshalAs(UnmanagedType.Bool)] public bool fEnable;
-            public IntPtr hRgnBlur;
-            [MarshalAs(UnmanagedType.Bool)] public bool fTransitionOnMaximized;
-        }
-
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmEnableBlurBehindWindow(IntPtr hwnd, ref DWM_BLURBEHIND blurBehind);
-
-        private const uint DWM_BB_ENABLE = 0x00000001;
-
         private static readonly SolidColorBrush InkMuteBrush = CreateBrush(0x8F, 0xC6, 0xDB, 0xF8);
         private static readonly SolidColorBrush InkFaintBrush = CreateBrush(0x5C, 0xC6, 0xDB, 0xF8);
         private static readonly SolidColorBrush OkBrush = CreateBrush(0xFF, 0xA4, 0xE7, 0xBA);
@@ -92,17 +77,6 @@ namespace n1ssan_launcher
 
         private void Window_SourceInitialized(object? sender, EventArgs e)
         {
-            IntPtr windowHandle = new WindowInteropHelper(this).Handle;
-
-            DWM_BLURBEHIND blurBehind = new DWM_BLURBEHIND
-            {
-                dwFlags = DWM_BB_ENABLE,
-                fEnable = true,
-                hRgnBlur = IntPtr.Zero,
-                fTransitionOnMaximized = false
-            };
-
-            DwmEnableBlurBehindWindow(windowHandle, ref blurBehind);
             WindowGlassEffects.Apply(this);
         }
 
@@ -847,10 +821,15 @@ namespace n1ssan_launcher
             if (GlassContent == null || GlassContent.ActualWidth <= 0 || GlassContent.ActualHeight <= 0)
                 return;
 
+            // GlassContent sits inside RootBorder's 1px border, so its clip must
+            // match the inner (29px) corner radius, not the outer 30px one. A
+            // 30px clip on the inset grid let the child draw over the border at
+            // the corners and made the rounded border look broken.
+            double radius = Math.Max(0, RootBorder.CornerRadius.TopLeft - RootBorder.BorderThickness.Top);
             GlassContent.Clip = new RectangleGeometry(
                 new Rect(0, 0, GlassContent.ActualWidth, GlassContent.ActualHeight),
-                30,
-                30);
+                radius,
+                radius);
         }
 
         private void Header_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
