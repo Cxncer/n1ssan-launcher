@@ -357,7 +357,7 @@ namespace n1ssan_launcher
 
                 StartupDiagnostics.Write(
                     $"[Update] {LauncherVersion.Display} -> {info.LatestTag} " +
-                    $"({(info.UsesDelta ? "delta" : "full")} asset, {info.DownloadBytes} bytes); injection paused.");
+                    $"(full archive, {info.DownloadBytes} bytes); injection paused.");
 
                 if (!Dispatcher.CheckAccess())
                     Dispatcher.Invoke(() => ShowUpdateAvailable(info));
