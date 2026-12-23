@@ -12,6 +12,11 @@ namespace n1ssan_launcher
         public const string Full = "Beta.Build.v1.0.5";
         public const string Display = "v1.0.5";
 
+        // Build marker for rebuilds published under the same version. The release
+        // publishes the same number in n1ssan-build.json; a launcher offers the
+        // update when the release marker is larger than this one.
+        public const int Build = 2;
+
         public static readonly Version Number = new(1, 0, 5);
 
         private static readonly Regex Pattern = new(

@@ -19,6 +19,7 @@ namespace n1ssan_launcher
         public Version Current { get; init; } = new(0, 0, 0);
         public Version Latest { get; init; } = new(0, 0, 0);
         public string LatestTag { get; init; } = string.Empty;
+        public int LatestBuild { get; init; }
         public UpdateAsset? DeltaAsset { get; init; }
         public UpdateAsset? FullAsset { get; init; }
 
@@ -55,6 +56,7 @@ namespace n1ssan_launcher
     {
         private const string LatestReleaseUrl =
             "https://api.github.com/repos/Cxncer/CS2-N1ssan-Main/releases/latest";
+        private const string BuildMarkerAssetName = "n1ssan-build.json";
 
         private readonly HttpClient _client;
 
@@ -90,7 +92,7 @@ namespace n1ssan_launcher
                     ? tagElement.GetString() ?? string.Empty
                     : string.Empty;
 
-                if (!LauncherVersion.TryParse(tag, out Version latest) || latest <= LauncherVersion.Number)
+                if (!LauncherVersion.TryParse(tag, out Version latest) || latest < LauncherVersion.Number)
                     return null;
 
                 var assets = new List<UpdateAsset>();
@@ -119,6 +121,28 @@ namespace n1ssan_launcher
                 }
 
                 string latestTag = LauncherVersion.ShortTag(latest);
+                int remoteBuild = 0;
+
+                // The same version number can still be a newer build. The release
+                // publishes n1ssan-build.json for that case; without a newer marker
+                // there is nothing to offer.
+                if (latest == LauncherVersion.Number)
+                {
+                    UpdateAsset? marker = assets.FirstOrDefault(asset =>
+                        string.Equals(asset.Name, BuildMarkerAssetName, StringComparison.OrdinalIgnoreCase));
+
+                    if (marker == null)
+                        return null;
+
+                    remoteBuild = await ReadRemoteBuildAsync(marker.DownloadUrl, LauncherVersion.Number, ct);
+
+                    if (remoteBuild <= LauncherVersion.Build)
+                        return null;
+
+                    StartupDiagnostics.Write(
+                        $"[Update] Build marker for {latestTag}: local {LauncherVersion.Build}, release {remoteBuild}.");
+                }
+
                 string deltaName =
                     $"n1ssan-delta-from-{LauncherVersion.Display}-to-{latestTag}.zip";
 
@@ -143,6 +167,7 @@ namespace n1ssan_launcher
                     Current = LauncherVersion.Number,
                     Latest = latest,
                     LatestTag = latestTag,
+                    LatestBuild = remoteBuild,
                     DeltaAsset = delta,
                     FullAsset = full
                 };
@@ -151,6 +176,42 @@ namespace n1ssan_launcher
             {
                 StartupDiagnostics.Write("[Update] Release check failed: " + ex.Message);
                 return null;
+            }
+        }
+
+        private async Task<int> ReadRemoteBuildAsync(
+            string url,
+            Version releaseVersion,
+            CancellationToken ct)
+        {
+            try
+            {
+                using HttpResponseMessage response = await _client.GetAsync(url, ct);
+                if (!response.IsSuccessStatusCode)
+                    return 0;
+
+                string body = await response.Content.ReadAsStringAsync(ct);
+                using JsonDocument document = JsonDocument.Parse(body);
+                JsonElement root = document.RootElement;
+
+                if (!root.TryGetProperty("build", out JsonElement buildElement) ||
+                    !buildElement.TryGetInt32(out int build) || build <= 0)
+                    return 0;
+
+                if (root.TryGetProperty("version", out JsonElement versionElement))
+                {
+                    string versionText = versionElement.GetString() ?? string.Empty;
+                    if (!LauncherVersion.TryParse(versionText, out Version markerVersion) ||
+                        markerVersion != releaseVersion)
+                        return 0;
+                }
+
+                return build;
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("[Update] Could not read the build marker: " + ex.Message);
+                return 0;
             }
         }
 

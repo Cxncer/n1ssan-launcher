@@ -355,8 +355,12 @@ namespace n1ssan_launcher
                 _updateInfo = info;
                 _updateRequired = true;
 
+                string releaseLabel = info.LatestBuild > 0
+                    ? $"{info.LatestTag} build {info.LatestBuild}"
+                    : info.LatestTag;
+
                 StartupDiagnostics.Write(
-                    $"[Update] {LauncherVersion.Display} -> {info.LatestTag} " +
+                    $"[Update] {LauncherVersion.Display} build {LauncherVersion.Build} -> {releaseLabel} " +
                     $"({(info.UsesDelta ? "delta" : "full")} asset, {info.DownloadBytes} bytes); injection paused.");
 
                 if (!Dispatcher.CheckAccess())
@@ -377,7 +381,9 @@ namespace n1ssan_launcher
 
             _updateUiState = UpdateUiState.Idle;
             UpdateLabelText.Text = "UPDATE AVAILABLE";
-            UpdateVersionText.Text = $"{LauncherVersion.Display} → {info.LatestTag}";
+            UpdateVersionText.Text = info.LatestBuild > 0
+                ? $"{LauncherVersion.Display} → {info.LatestTag} · build {info.LatestBuild}"
+                : $"{LauncherVersion.Display} → {info.LatestTag}";
             UpdateDescText.Text = FormatMegabytes(info.DownloadBytes);
             UpdateBarFill.Width = 0;
             UpdateButton.Content = "UPDATE NOW";
